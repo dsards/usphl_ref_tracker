@@ -1,3 +1,4 @@
+import io
 import re
 import time
 from collections import defaultdict
@@ -5,6 +6,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
+from pypdf import PdfReader
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
 from openpyxl.chart.label import DataLabelList
@@ -13,10 +15,9 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
-# Default TimeToScore gamesheet URL templates (editable inside the Streamlit sidebar)
 DEFAULT_GAMESHEET_TEMPLATES = [
-    "https://stats.usphl.timetoscore.com/oss-scoresheet?game_id={game_id}&mode=display",
     "https://stats.usphl.timetoscore.com/generate-scorecard.php?game_id={game_id}",
+    "https://stats.usphl.timetoscore.com/oss-scoresheet?game_id={game_id}&mode=display",
 ]
 
 OUTPUT_XLSX = "usphl_officials_stats_2026_27.xlsx"
@@ -37,7 +38,6 @@ def clean_text(value: str) -> str:
 
 
 def split_offense_and_rule(offense_raw: str) -> Tuple[str, str]:
-    """Separate trailing rule code in parentheses if present."""
     cleaned = clean_text(offense_raw)
     match = re.search(r"\s*\(([^()]+)\)\s*$", cleaned)
     if match and re.search(r"\d", match.group(1)):
@@ -75,7 +75,7 @@ def fetch_url(session: requests.Session, url: str, retries: int = 2) -> requests
     last_exc = None
     for attempt in range(retries):
         try:
-            resp = session.get(url, headers=HEADERS, timeout=15)
+            resp = session.get(url, headers=HEADERS, timeout=20)
             resp.raise_for_status()
             return resp
         except requests.RequestException as exc:
@@ -88,23 +88,48 @@ def fetch_url(session: requests.Session, url: str, retries: int = 2) -> requests
 
 
 def split_names(raw: str) -> List[str]:
-    """Split official names separated by commas, slashes, or semicolons."""
     text = clean_text(raw)
     if not text or text.lower() in ("n/a", "none", "tbd", "-", "--"):
         return []
     parts = re.split(r"\s*(?:,|/|;|&|\band\b)\s*", text)
     results = []
     for part in parts:
-        # Remove leading labels like "#1", "1:", "Ref:", etc.
         name = re.sub(r"^(?:#?\d+[:.)-]?\s*)", "", part).strip()
-        if name and len(name) > 1 and name.lower() not in ("referee", "linesman", "linesmen", "official"):
+        if (
+            name
+            and len(name) > 1
+            and not re.match(r"^(?:referee|ref|linesman|linesmen|linesperson|official)s?$", name, flags=re.I)
+        ):
             if name not in results:
                 results.append(name)
     return results
 
 
-def extract_officials_from_soup(soup: BeautifulSoup) -> Tuple[List[str], List[str]]:
-    """Extract Referee and Linesman names from TimeToScore tables or text lines."""
+def detect_league_from_text(text: str, fallback: str = "USPHL") -> str:
+    upper = text.upper()
+    if "NCDC" in upper:
+        return "NCDC"
+    if "PREMIER" in upper:
+        return "USPHL Premier"
+    return fallback
+
+
+def extract_pdf_text(pdf_bytes: bytes) -> str:
+    """Extract readable text from a PDF gamesheet, preserving column layout."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    pages = []
+    for page in reader.pages:
+        try:
+            txt = page.extract_text(extraction_mode="layout") or ""
+        except Exception:
+            txt = page.extract_text() or ""
+        if txt.strip():
+            pages.append(txt)
+    return "\n".join(pages)
+
+
+def parse_officials_from_pdf_text(text: str) -> Tuple[List[str], List[str]]:
+    """Extract Referees and Linesmen from layout-preserved PDF lines."""
     referees: List[str] = []
     linesmen: List[str] = []
 
@@ -113,100 +138,76 @@ def extract_officials_from_soup(soup: BeautifulSoup) -> Tuple[List[str], List[st
             if n not in target:
                 target.append(n)
 
-    # Pass 1: Scan HTML table cells (common TimeToScore layout: label cell -> value cell)
-    for tr in soup.find_all("tr"):
-        cells = [clean_text(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
-        for idx, cell in enumerate(cells):
-            lower = cell.lower().rstrip(":")
-            next_val = cells[idx + 1] if idx + 1 < len(cells) else ""
+    ref_label_re = re.compile(r"^(?:referee|ref)(?:s|\s*#?\d)?$", flags=re.I)
+    line_label_re = re.compile(r"^(?:linesman|linesmen|linesperson|linespersons|line)(?:\s*#?\d)?$", flags=re.I)
 
-            if re.match(r"^referee(?:s|\s*#?\d)?$", lower):
-                add_unique(referees, split_names(next_val))
-            elif re.match(r"^(?:linesman|linesmen|linesperson|linespersons)(?:\s*#?\d)?$", lower):
-                add_unique(linesmen, split_names(next_val))
-            elif ":" in cell:
-                label, val = cell.split(":", 1)
-                lbl = label.strip().lower()
-                if re.match(r"^referee(?:s|\s*#?\d)?$", lbl):
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+
+        # Split wide PDF columns separated by 3+ spaces
+        segments = [s.strip() for s in re.split(r"\s{3,}", raw_line) if s.strip()]
+        for idx, seg in enumerate(segments):
+            if ":" in seg:
+                label, val = seg.split(":", 1)
+                lbl = label.strip()
+                val = val.strip()
+                if not val and idx + 1 < len(segments) and ":" not in segments[idx + 1]:
+                    val = segments[idx + 1]
+                if ref_label_re.match(lbl):
                     add_unique(referees, split_names(val))
-                elif re.match(r"^(?:linesman|linesmen|linesperson|linespersons)(?:\s*#?\d)?$", lbl):
+                elif line_label_re.match(lbl):
                     add_unique(linesmen, split_names(val))
-
-    # Pass 2: Fallback scan across line-by-line text
-    if not referees and not linesmen:
-        lines = [clean_text(line) for line in soup.get_text("\n").splitlines() if clean_text(line)]
-        mode = None
-        stop_prefixes = (
-            "scorekeeper",
-            "timekeeper",
-            "official scorer",
-            "three stars",
-            "game start",
-            "game end",
-            "scoring",
-            "penalties",
-            "shots",
-            "coach",
-            "attendance",
-        )
-        for line in lines:
-            lower = line.lower()
-            if re.match(r"^referee(?:s|\s*#?\d)?\s*:", lower):
-                mode = "ref"
-                add_unique(referees, split_names(line.split(":", 1)[1]))
-                continue
-            if re.match(r"^(?:linesman|linesmen|linesperson|linespersons)(?:\s*#?\d)?\s*:", lower):
-                mode = "line"
-                add_unique(linesmen, split_names(line.split(":", 1)[1]))
-                continue
-            if lower.startswith(stop_prefixes):
-                mode = None
-                continue
-            if mode == "ref" and len(line) < 45:
-                add_unique(referees, split_names(line))
-            elif mode == "line" and len(line) < 45:
-                add_unique(linesmen, split_names(line))
+            else:
+                lbl = seg.rstrip(":").strip()
+                next_seg = segments[idx + 1] if idx + 1 < len(segments) else ""
+                if next_seg and ":" not in next_seg:
+                    if ref_label_re.match(lbl):
+                        add_unique(referees, split_names(next_seg))
+                    elif line_label_re.match(lbl):
+                        add_unique(linesmen, split_names(next_seg))
 
     return referees, linesmen
 
 
-def extract_teams_and_date(soup: BeautifulSoup) -> Tuple[str, str, str]:
-    """Extract Away Team, Home Team, and Game Date from TimeToScore headers."""
-    flat_text = clean_text(soup.get_text(" ", strip=True))
+def parse_teams_and_date_from_pdf(text: str) -> Tuple[str, str, str]:
     away_team = ""
     home_team = ""
     game_date = ""
 
-    # Pattern 1: "Away at Home - Oct 18, 2026" or "Away vs Home"
-    title_text = clean_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
-    for candidate in (title_text, flat_text[:400]):
-        match = re.search(
-            r"([A-Za-z0-9 .'\-&]+?)\s+(?:at|@|vs\.?)\s+([A-Za-z0-9 .'\-&]+?)(?:\s*[-|]\s*([A-Z][a-z]{2,8}\.?\s+\d{1,2},\s+\d{4}))",
-            candidate,
-        )
-        if match:
-            away_team = re.sub(r"^(?:gamesheet|scoresheet|scorecard)\s*:\s*", "", match.group(1), flags=re.I).strip()
-            home_team = match.group(2).strip()
-            game_date = match.group(3).strip()
-            break
+    for raw_line in text.splitlines()[:40]:
+        line = raw_line.strip()
+        if not line:
+            continue
 
-    # Pattern 2: Table cells labeled Visitor/Away, Home, Date
-    for tr in soup.find_all("tr"):
-        cells = [clean_text(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
-        for idx, cell in enumerate(cells):
-            lower = cell.lower().rstrip(":")
-            val = cells[idx + 1] if idx + 1 < len(cells) else ""
-            if not away_team and lower in ("visitor", "visiting", "visiting team", "away", "away team") and val:
-                away_team = val
-            elif not home_team and lower in ("home", "home team") and val:
-                home_team = val
-            elif not game_date and lower in ("date", "game date") and val:
-                game_date = val
+        segments = [s.strip() for s in re.split(r"\s{3,}", line) if s.strip()]
+        for idx, seg in enumerate(segments):
+            if ":" in seg:
+                lbl, val = seg.split(":", 1)
+                lbl_low = lbl.strip().lower()
+                val = val.strip()
+                if not val and idx + 1 < len(segments) and ":" not in segments[idx + 1]:
+                    val = segments[idx + 1]
+                if not away_team and lbl_low in ("visitor", "visiting", "visiting team", "away", "away team"):
+                    away_team = val
+                elif not home_team and lbl_low in ("home", "home team"):
+                    home_team = val
+                elif not game_date and lbl_low in ("date", "game date"):
+                    game_date = val
+
+        if not (away_team and home_team):
+            vs_match = re.search(
+                r"^([A-Za-z0-9 .'\-&]+?)\s+(?:at|@|vs\.?)\s+([A-Za-z0-9 .'\-&]+?)(?:\s{2,}|$)",
+                line,
+            )
+            if vs_match:
+                away_team = away_team or vs_match.group(1).strip()
+                home_team = home_team or vs_match.group(2).strip()
 
     if not game_date:
         date_match = re.search(
             r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})",
-            flat_text,
+            text[:1200],
         )
         if date_match:
             game_date = date_match.group(1)
@@ -214,265 +215,195 @@ def extract_teams_and_date(soup: BeautifulSoup) -> Tuple[str, str, str]:
     return away_team, home_team, game_date
 
 
-def parse_penalties_from_soup(soup: BeautifulSoup, away_team: str, home_team: str) -> List[dict]:
-    """Parse penalties from either a combined penalty table or separate Visitor/Home penalty tables."""
+def parse_penalties_from_pdf_text(text: str, away_team: str, home_team: str) -> List[dict]:
+    """Parse penalty rows from TimeToScore PDF scorecard text."""
     penalties: List[dict] = []
+    in_penalties = False
+    current_side = ""
 
-    for table in soup.find_all("table"):
-        rows = table.find_all("tr")
-        if len(rows) < 2:
+    # Pattern A: Period, Side/Team, Player, Min, Offense, Time (or Period, Player, Offense, Min, Time)
+    row_patterns = [
+        # Per | V/H | Player | Min | Offense | Time
+        re.compile(
+            r"^(?P<period>[1-3]|OT\d?|SO|1st|2nd|3rd)\s+(?P<side>V|H|VIS|AWAY|HOME)\s+"
+            r"(?P<player>#?\d+(?:\s+[A-Za-z.'\-]+)?)\s+(?P<mins>\d+(?:\.\d{1,2}|:00)?)\s+"
+            r"(?P<offense>.+?)\s+(?P<time>\d{1,2}:\d{2})\b",
+            flags=re.I,
+        ),
+        # Per | Time | Player | Offense | Min
+        re.compile(
+            r"^(?P<period>[1-3]|OT\d?|SO|1st|2nd|3rd)\s+(?P<time>\d{1,2}:\d{2})\s+"
+            r"(?P<player>#?\d+(?:\s+[A-Za-z.'\-]+)?)\s+(?P<offense>[A-Za-z][A-Za-z0-9 /\-().']+?)\s+"
+            r"(?P<mins>\d+(?:\.\d{1,2}|:00)?)\b",
+            flags=re.I,
+        ),
+        # Per | Player | Offense | Min | Time
+        re.compile(
+            r"^(?P<period>[1-3]|OT\d?|SO|1st|2nd|3rd)\s+(?P<player>#?\d+(?:\s+[A-Za-z.'\-]+)?)\s+"
+            r"(?P<offense>[A-Za-z][A-Za-z0-9 /\-().']+?)\s+(?P<mins>\d+(?:\.\d{1,2}|:00)?)\s+"
+            r"(?P<time>\d{1,2}:\d{2})\b",
+            flags=re.I,
+        ),
+    ]
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        upper = line.upper()
+
+        if "PENALT" in upper:
+            in_penalties = True
+            if "VISITOR" in upper or "AWAY" in upper:
+                current_side = "V"
+            elif "HOME" in upper:
+                current_side = "H"
             continue
 
-        header_idx = None
-        col_map: Dict[str, int] = {}
-        side_context = ""
+        if in_penalties and any(stop in upper for stop in ("GOALIE", "GOALTEND", "SCORING SUMMARY", "OFFICIALS", "SIGNATURES")):
+            if "PENALT" not in upper:
+                in_penalties = False
+                continue
 
-        for idx, tr in enumerate(rows[:4]):
-            cells = [clean_text(c.get_text(" ", strip=True)).lower() for c in tr.find_all(["th", "td"], recursive=False)]
-            joined = " ".join(cells)
-            if "visitor" in joined or "away" in joined:
-                side_context = "V"
-            elif "home" in joined:
-                side_context = "H"
+        if not in_penalties:
+            continue
 
-            temp_map: Dict[str, int] = {}
-            for c_i, text in enumerate(cells):
-                if text in ("per", "p", "period"):
-                    temp_map["period"] = c_i
-                elif text in ("team", "t", "v/h"):
-                    temp_map["team"] = c_i
-                elif text in ("player", "#", "no", "plyr", "no.", "jersey"):
-                    temp_map.setdefault("player", c_i)
-                elif text in ("min", "m", "pim", "mins", "minutes", "length"):
-                    temp_map["minutes"] = c_i
-                elif text in ("offense", "offence", "infraction", "penalty", "call", "description"):
-                    temp_map["offense"] = c_i
-                elif text in ("time", "off", "off ice", "clock"):
-                    temp_map.setdefault("time", c_i)
+        if upper.startswith(("VISITOR", "AWAY")):
+            current_side = "V"
+        elif upper.startswith("HOME"):
+            current_side = "H"
 
-            if "offense" in temp_map and ("minutes" in temp_map or "period" in temp_map):
-                header_idx = idx
-                col_map = temp_map
+        # Handle two side-by-side penalty columns (Visitor on left, Home on right)
+        chunks = [c.strip() for c in re.split(r"\s{6,}", raw_line) if c.strip()]
+        if len(chunks) == 2:
+            chunk_sides = [("V", chunks[0]), ("H", chunks[1])]
+        else:
+            chunk_sides = [(current_side, line)]
+
+        for default_side, chunk in chunk_sides:
+            for pat in row_patterns:
+                m = pat.match(chunk)
+                if not m:
+                    continue
+                gd = m.groupdict()
+                side_raw = (gd.get("side") or default_side or "").upper()
+                side = "H" if side_raw.startswith("H") else ("V" if side_raw.startswith(("V", "A")) else "")
+                mins_str = gd["mins"].replace(":00", "")
+                try:
+                    minutes = float(mins_str)
+                except ValueError:
+                    minutes = 0.0
+
+                infraction, rule_code = split_offense_and_rule(gd["offense"])
+                team = home_team if side == "H" else (away_team if side == "V" else "")
+                penalties.append(
+                    {
+                        "period": gd["period"],
+                        "side": side,
+                        "team": team,
+                        "player": clean_text(gd["player"]),
+                        "minutes": minutes,
+                        "infraction": infraction,
+                        "rule_code": rule_code,
+                        "time": gd["time"],
+                    }
+                )
                 break
-
-        if header_idx is None:
-            continue
-
-        for tr in rows[header_idx + 1 :]:
-            cells = [clean_text(c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"], recursive=False)]
-            if not cells or len(cells) <= col_map["offense"]:
-                continue
-
-            offense_raw = cells[col_map["offense"]]
-            if not offense_raw or offense_raw.lower() in ("offense", "infraction", "penalty", "total", "totals"):
-                continue
-
-            period = cells[col_map["period"]] if "period" in col_map and col_map["period"] < len(cells) else ""
-            player = cells[col_map["player"]] if "player" in col_map and col_map["player"] < len(cells) else ""
-            clock_time = cells[col_map["time"]] if "time" in col_map and col_map["time"] < len(cells) else ""
-
-            mins_raw = cells[col_map["minutes"]] if "minutes" in col_map and col_map["minutes"] < len(cells) else "2"
-            mins_match = re.search(r"\d+(?:\.\d+)?", mins_raw)
-            minutes = float(mins_match.group(0)) if mins_match else 0.0
-
-            raw_team = cells[col_map["team"]] if "team" in col_map and col_map["team"] < len(cells) else side_context
-            side = ""
-            team = raw_team
-
-            upper_team = raw_team.upper()
-            if upper_team in ("V", "VIS", "VISITOR", "AWAY"):
-                side = "V"
-                team = away_team or "Visitor"
-            elif upper_team in ("H", "HOME"):
-                side = "H"
-                team = home_team or "Home"
-            elif away_team and away_team.lower() in raw_team.lower():
-                side = "V"
-                team = away_team
-            elif home_team and home_team.lower() in raw_team.lower():
-                side = "H"
-                team = home_team
-            elif side_context in ("V", "H"):
-                side = side_context
-                team = away_team if side == "V" else home_team
-
-            infraction, rule_code = split_offense_and_rule(offense_raw)
-            penalties.append(
-                {
-                    "period": period,
-                    "side": side,
-                    "team": team,
-                    "player": player,
-                    "minutes": minutes,
-                    "infraction": infraction,
-                    "rule_code": rule_code,
-                    "time": clock_time,
-                }
-            )
 
     return penalties
 
 
-def parse_gamesheet_json(payload: dict) -> Optional[dict]:
-    """Parse TimeToScore JSON game payloads if the endpoint returns JSON."""
-    if not isinstance(payload, dict):
-        return None
+def parse_pdf_gamesheet(pdf_bytes: bytes, fallback_league: str = "USPHL") -> Tuple[Optional[dict], str]:
+    """Parse a TimeToScore PDF gamesheet and return (parsed_dict, extracted_text)."""
+    text = extract_pdf_text(pdf_bytes)
+    if len(text.strip()) < 50:
+        return None, text
 
-    away_team = clean_text(
-        payload.get("away_team")
-        or payload.get("visitor_name")
-        or payload.get("away_name")
-        or (payload.get("away", {}) or {}).get("name", "")
+    if re.search(r"invalid game|game not found|not been played", text, flags=re.I):
+        return None, text
+
+    away_team, home_team, game_date = parse_teams_and_date_from_pdf(text)
+    referees, linesmen = parse_officials_from_pdf_text(text)
+    penalties = parse_penalties_from_pdf_text(text, away_team, home_team)
+    detected_league = detect_league_from_text(text, fallback=fallback_league)
+
+    if not referees and not linesmen and not penalties:
+        return None, text
+
+    return (
+        {
+            "league": detected_league,
+            "date": game_date,
+            "away_team": away_team or "Visitor",
+            "home_team": home_team or "Home",
+            "referees": referees,
+            "linesmen": linesmen,
+            "penalties": penalties,
+        },
+        text,
     )
-    home_team = clean_text(
-        payload.get("home_team")
-        or payload.get("home_name")
-        or (payload.get("home", {}) or {}).get("name", "")
-    )
-    game_date = clean_text(payload.get("date") or payload.get("game_date") or "")
-
-    referees: List[str] = []
-    linesmen: List[str] = []
-
-    officials = payload.get("officials") or payload.get("game_officials") or {}
-    if isinstance(officials, dict):
-        for key, val in officials.items():
-            k = key.lower()
-            names = val if isinstance(val, list) else split_names(str(val))
-            if "ref" in k:
-                for n in names:
-                    if clean_text(n) and clean_text(n) not in referees:
-                        referees.append(clean_text(n))
-            elif "line" in k:
-                for n in names:
-                    if clean_text(n) and clean_text(n) not in linesmen:
-                        linesmen.append(clean_text(n))
-    elif isinstance(officials, list):
-        for item in officials:
-            if not isinstance(item, dict):
-                continue
-            role = str(item.get("role") or item.get("position") or "").lower()
-            name = clean_text(item.get("name") or f"{item.get('first_name', '')} {item.get('last_name', '')}")
-            if not name:
-                continue
-            if "ref" in role and name not in referees:
-                referees.append(name)
-            elif "line" in role and name not in linesmen:
-                linesmen.append(name)
-
-    raw_penalties = payload.get("penalties") or []
-    penalties = []
-    if isinstance(raw_penalties, list):
-        for p in raw_penalties:
-            if not isinstance(p, dict):
-                continue
-            offense_raw = str(p.get("infraction") or p.get("offense") or p.get("description") or "")
-            if not offense_raw:
-                continue
-            infraction, rule_code = split_offense_and_rule(offense_raw)
-            side_raw = str(p.get("side") or p.get("home_away") or "").upper()
-            side = "H" if side_raw.startswith("H") else ("V" if side_raw.startswith(("V", "A")) else "")
-            team = clean_text(p.get("team") or (home_team if side == "H" else away_team))
-            try:
-                minutes = float(p.get("minutes") or p.get("pim") or 0)
-            except (TypeError, ValueError):
-                minutes = 0.0
-            penalties.append(
-                {
-                    "period": clean_text(p.get("period") or ""),
-                    "side": side,
-                    "team": team,
-                    "player": clean_text(p.get("player") or p.get("player_name") or ""),
-                    "minutes": minutes,
-                    "infraction": infraction,
-                    "rule_code": rule_code or clean_text(p.get("rule") or ""),
-                    "time": clean_text(p.get("time") or ""),
-                }
-            )
-
-    if not away_team and not home_team and not penalties and not referees:
-        return None
-
-    return {
-        "date": game_date,
-        "away_team": away_team,
-        "home_team": home_team,
-        "referees": referees,
-        "linesmen": linesmen,
-        "penalties": penalties,
-    }
 
 
-def parse_gamesheet_response(resp: requests.Response) -> Optional[dict]:
-    """Parse either JSON or HTML gamesheet content."""
+def parse_gamesheet_response(resp: requests.Response, fallback_league: str = "USPHL") -> Tuple[Optional[dict], str]:
+    """Handle PDF (primary TimeToScore format) or HTML gamesheets."""
     content_type = resp.headers.get("Content-Type", "").lower()
-    if "application/json" in content_type or resp.text.lstrip().startswith("{"):
-        try:
-            return parse_gamesheet_json(resp.json())
-        except ValueError:
-            pass
+    is_pdf = "application/pdf" in content_type or resp.content[:5] == b"%PDF-"
+
+    if is_pdf:
+        return parse_pdf_gamesheet(resp.content, fallback_league=fallback_league)
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    flat_text = clean_text(soup.get_text(" ", strip=True))
+    text = soup.get_text("\n")
+    flat_text = clean_text(text)
     if len(flat_text) < 80:
-        return None
+        return None, flat_text
 
-    # Skip clearly unplayed / invalid gamesheets
-    if re.search(r"invalid game|game not found|not been played|no game data", flat_text, flags=re.I):
-        return None
-
-    away_team, home_team, game_date = extract_teams_and_date(soup)
-    referees, linesmen = extract_officials_from_soup(soup)
-    penalties = parse_penalties_from_soup(soup, away_team, home_team)
-
-    # Require at least teams + either officials or penalties to count as completed
-    if not (away_team or home_team):
-        return None
+    away_team, home_team, game_date = parse_teams_and_date_from_pdf(text)
+    referees, linesmen = parse_officials_from_pdf_text(text)
+    penalties = parse_penalties_from_pdf_text(text, away_team, home_team)
     if not referees and not linesmen and not penalties:
-        return None
+        return None, text[:3500]
 
-    return {
-        "date": game_date,
-        "away_team": away_team or "Visitor",
-        "home_team": home_team or "Home",
-        "referees": referees,
-        "linesmen": linesmen,
-        "penalties": penalties,
-    }
+    return (
+        {
+            "league": detect_league_from_text(text, fallback=fallback_league),
+            "date": game_date,
+            "away_team": away_team or "Visitor",
+            "home_team": home_team or "Home",
+            "referees": referees,
+            "linesmen": linesmen,
+            "penalties": penalties,
+        },
+        text,
+    )
 
 
 def test_single_gamesheet(url: str) -> dict:
-    """Fetch and parse one live USPHL gamesheet URL for quick diagnostics in Streamlit."""
+    """Fetch one live USPHL gamesheet URL (PDF or HTML) and return parsed fields + readable text."""
     session = requests.Session()
     resp = fetch_url(session, url)
-    parsed = parse_gamesheet_response(resp)
-    soup = BeautifulSoup(resp.text, "html.parser")
-    snippet = clean_text(soup.get_text(" ", strip=True))[:600]
+    is_pdf = "application/pdf" in resp.headers.get("Content-Type", "").lower() or resp.content[:5] == b"%PDF-"
+    parsed, extracted_text = parse_gamesheet_response(resp)
     return {
         "status_code": resp.status_code,
         "url": resp.url,
+        "is_pdf": is_pdf,
         "parsed": parsed,
-        "text_preview": snippet,
+        "text_preview": extracted_text[:4000],
     }
 
 
 def discover_game_ids_from_schedule(session: requests.Session, schedule_url: str) -> List[int]:
-    """Extract unique numeric game_id values from a TimeToScore schedule page or JSON."""
     resp = fetch_url(session, schedule_url)
     ids = set()
-
-    # Search raw HTML/JSON for game_id query params or JSON fields
     for match in re.finditer(r"(?:game_id|gameId)[\"'=:\s]+(\d{3,8})", resp.text):
         ids.add(int(match.group(1)))
-
-    # Also check anchor links explicitly
     soup = BeautifulSoup(resp.text, "html.parser")
     for a in soup.find_all("a", href=True):
         full_href = urljoin(schedule_url, a["href"])
         m = re.search(r"game_id=(\d{3,8})", full_href)
         if m:
             ids.add(int(m.group(1)))
-
     return sorted(ids)
 
 
@@ -544,7 +475,7 @@ def add_penalties_per_game_chart(ws, num_rows: int, anchor: str = "K2"):
     if num_rows == 0:
         return
 
-    chart_rows = min(num_rows, 40)  # Keep chart readable across large USPHL official pools
+    chart_rows = min(num_rows, 40)
     last_row = chart_rows + 1
 
     chart = BarChart()
@@ -595,19 +526,18 @@ def add_diverging_color_scale(
     rule = ColorScaleRule(
         start_type="num",
         start_value=round(midpoint - span, 4),
-        start_color="9DC3E6",  # Blue: more calls on Away team
+        start_color="9DC3E6",
         mid_type="num",
         mid_value=midpoint,
         mid_color="FFFFFF",
         end_type="num",
         end_value=round(midpoint + span, 4),
-        end_color="F4A6A6",    # Coral: more calls on Home team
+        end_color="F4A6A6",
     )
     ws.conditional_formatting.add(f"{col_letter}2:{col_letter}{num_rows + 1}", rule)
 
 
 def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> str:
-    """Aggregate parsed USPHL games (Premier & NCDC) and export the 7-tab Excel workbook."""
     ref_games = defaultdict(int)
     ref_calls = defaultdict(int)
     ref_pim = defaultdict(float)
@@ -619,7 +549,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
     line_pim = defaultdict(float)
     line_side = defaultdict(lambda: {"home_calls": 0, "away_calls": 0})
 
-    # (league, role, official) -> team -> stats
     official_team_stats = defaultdict(lambda: defaultdict(lambda: {"games": 0, "calls": 0, "pim": 0.0}))
 
     game_crews_rows = []
@@ -637,7 +566,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
 
         ref_label = " / ".join(refs)
         line_label = " / ".join(lines)
-
         game_total_calls = len(pens)
         game_total_pim = sum(p["minutes"] for p in pens)
 
@@ -660,19 +588,9 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
         for p in pens:
             penalty_log_rows.append(
                 [
-                    league,
-                    game_id,
-                    date_str,
-                    ref_label,
-                    line_label,
-                    p["period"],
-                    p["team"],
-                    p["side"],
-                    p["player"],
-                    fmt_num(p["minutes"]),
-                    p["infraction"],
-                    p["rule_code"],
-                    p["time"],
+                    league, game_id, date_str, ref_label, line_label,
+                    p["period"], p["team"], p["side"], p["player"],
+                    fmt_num(p["minutes"]), p["infraction"], p["rule_code"], p["time"],
                 ]
             )
 
@@ -703,7 +621,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
                 elif p["side"] == "V":
                     line_side[l_key]["away_calls"] += 1
 
-    # 1. Referee Summary rows sorted by Penalties / Game descending
     sorted_ref_keys = sorted(
         ref_games,
         key=lambda k: (ref_calls[k] / ref_games[k] if ref_games[k] else 0.0, ref_calls[k]),
@@ -727,7 +644,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
             [league, ref, gp, calls, calls / gp if gp else 0.0, fmt_num(pim), top_inf, top_calls, top_pct]
         )
 
-    # 2. Linesman Summary rows
     sorted_line_keys = sorted(line_games, key=lambda k: (line_games[k], line_calls[k]), reverse=True)
     line_summary_rows = []
     for k in sorted_line_keys:
@@ -741,7 +657,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
             [league, lm, gp, calls, calls / gp if gp else 0.0, fmt_num(pim), hc, ac, hc - ac]
         )
 
-    # 3. Infraction Breakdown rows
     infraction_rows = []
     for k in sorted_ref_keys:
         league, ref = k
@@ -758,7 +673,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
                 [league, ref, inf, rule, c, c / total_calls if total_calls else 0.0, c / gp if gp else 0.0, fmt_num(st_val["pim"])]
             )
 
-    # 4. Team Splits rows (both Referees and Linesmen)
     team_rows = []
     for (league, role, official), team_map in sorted(official_team_stats.items()):
         for team, st_val in sorted(team_map.items(), key=lambda item: item[1]["calls"], reverse=True):
@@ -767,7 +681,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
                 [league, role, official, team, gp, st_val["calls"], st_val["calls"] / gp if gp else 0.0, fmt_num(st_val["pim"])]
             )
 
-    # 5. Home vs Away Splits rows (Referees)
     home_away_rows = []
     for k in ref_games:
         league, ref = k
@@ -784,7 +697,6 @@ def build_workbook(parsed_games: List[dict], output_path: str = OUTPUT_XLSX) -> 
         )
     home_away_rows.sort(key=lambda r: (r[6], r[5]), reverse=True)
 
-    # Build Excel workbook
     wb = Workbook()
     wb.remove(wb.active)
 
@@ -894,31 +806,25 @@ def run_scan(
     output_path: str = OUTPUT_XLSX,
     progress_cb: Optional[Callable[[str, float], None]] = None,
 ) -> dict:
-    """
-    Scan completed gamesheets for one or more USPHL leagues (Premier / NCDC).
-
-    Each item in league_jobs supports:
-      - {"league": "USPHL Premier", "schedule_url": "..."}  OR
-      - {"league": "NCDC", "start_id": 100000, "end_id": 102000}
-    """
     templates = gamesheet_templates or DEFAULT_GAMESHEET_TEMPLATES
     session = requests.Session()
     parsed_games: List[dict] = []
     summary_notes: List[str] = []
 
     for job_idx, job in enumerate(league_jobs):
-        league = job["league"]
+        fallback_league = job["league"]
+        auto_detect = bool(job.get("auto_detect_league", False))
         game_ids: List[int] = []
         auto_stop = False
 
         if job.get("schedule_url"):
             if progress_cb:
-                progress_cb(f"[{league}] Discovering games from schedule URL...", 0.05)
+                progress_cb(f"[{fallback_league}] Discovering games from schedule URL...", 0.05)
             try:
                 game_ids = discover_game_ids_from_schedule(session, job["schedule_url"])
-                summary_notes.append(f"{league}: discovered {len(game_ids)} game IDs from schedule URL.")
+                summary_notes.append(f"{fallback_league}: discovered {len(game_ids)} game IDs.")
             except Exception as exc:
-                summary_notes.append(f"{league}: failed reading schedule URL ({exc}).")
+                summary_notes.append(f"{fallback_league}: failed reading schedule URL ({exc}).")
                 continue
         else:
             start_id = int(job["start_id"])
@@ -935,7 +841,7 @@ def run_scan(
             if progress_cb and idx % 3 == 0:
                 frac = (job_idx + (idx / total_ids)) / max(len(league_jobs), 1)
                 progress_cb(
-                    f"[{league}] Scanning game_id={gid} ({league_parsed} completed found)...",
+                    f"[{fallback_league}] Scanning game_id={gid} ({league_parsed} completed found)...",
                     min(frac, 0.95),
                 )
 
@@ -947,7 +853,7 @@ def run_scan(
                 try:
                     resp = fetch_url(session, url)
                     consecutive_errors = 0
-                    parsed = parse_gamesheet_response(resp)
+                    parsed, _ = parse_gamesheet_response(resp, fallback_league=fallback_league)
                     if parsed:
                         break
                 except requests.RequestException:
@@ -959,13 +865,13 @@ def run_scan(
                     consecutive_errors += 1
                     if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                         summary_notes.append(
-                            f"{league}: stopped at game_id={gid} after {MAX_CONSECUTIVE_ERRORS} consecutive network errors."
+                            f"{fallback_league}: stopped at game_id={gid} after {MAX_CONSECUTIVE_ERRORS} consecutive network errors."
                         )
                         break
                 consecutive_unplayed += 1
                 if auto_stop and consecutive_unplayed >= max_consecutive_unplayed:
                     summary_notes.append(
-                        f"{league}: auto-stopped at game_id={gid} after {max_consecutive_unplayed} consecutive unplayed games."
+                        f"{fallback_league}: auto-stopped at game_id={gid} after {max_consecutive_unplayed} consecutive unplayed games."
                     )
                     break
                 time.sleep(REQUEST_DELAY)
@@ -973,12 +879,13 @@ def run_scan(
 
             consecutive_unplayed = 0
             league_parsed += 1
-            parsed["league"] = league
+            if not auto_detect:
+                parsed["league"] = fallback_league
             parsed["game_id"] = gid
             parsed_games.append(parsed)
             time.sleep(REQUEST_DELAY)
 
-        summary_notes.append(f"{league}: parsed {league_parsed} completed gamesheets.")
+        summary_notes.append(f"{fallback_league}: parsed {league_parsed} completed gamesheets.")
 
     if not parsed_games:
         return {"parsed_count": 0, "output_path": None, "notes": summary_notes}
